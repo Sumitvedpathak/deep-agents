@@ -1,0 +1,134 @@
+'Context Isolation - All the intermediate work (tool calls, long documents) stays inside the subagents own context and is thrown away. '
+import os
+import dotenv
+from deepagents import create_deep_agent
+from langchain_core.tools import tool
+
+dotenv.load_dotenv()
+
+model_name = os.getenv("LLM_MODEL")
+
+SOURCES = {
+    "s1": {
+        "title": "City Mobility Report 2025",
+        "topic": "ridership",
+        "facts": [
+            "Toronto recorded 2.4 million scooter trips in 2025, up 38% from 2024.",
+            "62% of trips were under 3 km, mostly on weekday mornings.",
+            "Winter ridership falls by about 55% compared with July.",
+        ],
+    },
+    "s2": {
+        "title": "Scooter Safety Review",
+        "topic": "injuries and regulation",
+        "facts": [
+            "Emergency visits linked to scooters reached 410 in 2025, about 1 per 5,800 trips.",
+            "The city caps scooter speed at 20 km/h and bans sidewalk riding.",
+            "Operators must pay a $90 annual permit fee per scooter.",
+        ],
+    },
+    "s3": {
+        "title": "Rental Pricing Survey",
+        "topic": "pricing and competition",
+        "facts": [
+            "Typical pricing is a $1.00 unlock fee plus $0.45 per minute.",
+            "Three operators hold 91% of the Toronto market.",
+            "Monthly passes at $29.99 account for 14% of paid trips.",
+        ],
+    },
+}
+
+FILLER = (
+    "Analysts note that conditions vary by district and season, and that the figures "
+    "below should be read alongside local context. Operators continue to adjust fleet "
+    "sizes, charging schedules and parking rules in response to demand, city feedback "
+    "and weather. Several stakeholder groups, including cyclists, pedestrians and "
+    "business associations, have submitted comments, and the discussion remains "
+    "ongoing. Methodology follows standard industry practice, with data collected "
+    "from operator reports and city counters across the full calendar year."
+)
+
+def _make_body(source:dict) -> str:
+    sections = []
+    for i in range(1, 11):
+        text = f"[{source['title']}, section {i}] {FILLER}"
+        # hide one key fact in sections 2, 5 and 8
+        if i in (2, 5, 8):
+            text += " KEY FINDING: " + source["facts"][(i - 2) // 3]
+        sections.append(text)
+    return "\n\n".join(sections)
+
+@tool
+def list_sources() -> str:
+    """List the available sources as: source_id | title."""
+    return "\n".join(f"{sid} | {s['title']}" for sid, s in SOURCES.items())
+
+@tool
+def fetch_source(source_id: str) -> str:
+    """Fetch the full text of one source by its ID (from list_sources).
+    Returns a long document, roughly 600-700 words."""
+    s = SOURCES.get(source_id)
+    return _make_body(s) if s else f"No source with id {source_id}"
+
+market_analyst = {
+    "name": "market-analyst",
+    "description": "Handles ridership, pricing and market-share questions about Toronto e-scooters and returns 3 bullets of numbers.",
+    "system_prompt": (
+        "First call list_sources. Then call fetch_source only for sources about ridership, "
+        "pricing or market share. Return exactly 3 short bullets containing only the key numbers. "
+        "Keep the reply under 80 words."
+    ),
+    "tools": [list_sources, fetch_source],
+}
+
+safety_analyst = {
+    "name": "safety-analyst",
+    "description": "Handles injury and regulation questions about Toronto e-scooters and returns 3 bullets of numbers.",
+    "system_prompt": (
+        "First call list_sources. Then call fetch_source only for sources about injuries or "
+        "regulation. Return exactly 3 short bullets containing only the key numbers. "
+        "Keep the reply under 80 words."
+    ),
+    "tools": [list_sources, fetch_source],
+}
+
+system_prompt = f"""You are an expert orchestrator. You have two subagents: market-analyst and safety-analyst. 
+    Never use ls, glob or grep to look for them. You need to take their help of subagents in order to read the sources.
+    You have subagents as follows:
+    - market-analyst handles ridership, pricing and market-share questions.
+    - safety-analyst handles injury and regulation questions.
+    Step 1: in your first turn, call the task tool for both subagents.
+    Step 2: write /report.md using only the facts they return.
+    Write a report based on the 
+    subagents responses. You write short reports using the available data that you received from subagents.
+    Save key facts in your own words (not a copy of the text) to /notes/<agent_name>.md that you received from the subagents.
+    When all subagent responses are noted, write the report to /report.md using only your notes.
+    Your final reply should say the report is done and summarize it in 2 sentences.
+    State only facts from your notes. Do not add evaluations (strong, robust, low,
+    strict, comprehensive), and do not add a conclusion that isn't in the notes."""
+
+# system_prompt = """You are a report orchestrator.
+# The source documents are NOT files. Never use ls, glob or grep to look for them.
+# The only way to get their content is the task tool, which delegates to your subagents:
+# - market-analyst handles ridership, pricing and market-share questions.
+# - safety-analyst handles injury and regulation questions.
+# Step 1: in your first turn, call the task tool for both subagents.
+# Step 2: write /report.md using only the facts they return.
+# State only those facts and add no evaluations or conclusions.
+# Your final reply should say the report is done and summarize it in 2 sentences."""
+
+agent = create_deep_agent(
+    model=model_name,
+    system_prompt=system_prompt,
+    subagents=[market_analyst, safety_analyst],)
+
+input = {"messages":[{"role":"user","content":"Write a report based on the sources."}]}
+response = agent.invoke(input)
+
+for m in response["messages"]:
+    for c in getattr(m, "tool_calls", []) or []:
+        print("MAIN CALL:", c["name"], str(c["args"])[:150])
+
+print("=== FINAL ANSWER ===")
+print(response["messages"][-1].content)
+
