@@ -13,7 +13,9 @@ model_name = os.getenv("LLM_MODEL").split(":", 1)[-1]
 llm_model = ChatAnthropic(
     model=model_name,
     max_tokens=4000,
-    thinking={"type": "disabled"})
+    # thinking={"type": "disabled"}
+    thinking={"type": "adaptive", "display": "summarized"},
+    )
 
 VENUES = {
     "v1": {"name": "Maple Lodge",             "city": "Toronto",  "capacity": 20, "price_per_night": 1200},
@@ -104,8 +106,14 @@ agent = create_deep_agent(
     system_prompt=SYSTEM_PROMPT,
     middleware=[TodoListMiddleware()], #opt-in for planning
     checkpointer=InMemorySaver(),
-    interrupt_on={"book_venue": {"allowed_decisions":["approve", "reject"]}}
+    interrupt_on={"book_venue": {"allowed_decisions":["approve", "reject"]}},
 )
+
+def show_thinking(msg):
+    blocks = msg.content if isinstance(msg.content, list) else []
+    for b in blocks:
+        if b.get("type") == "thinking" and b.get("thinking"):
+            print("\n[Thinking]", b["thinking"])
 
 
 question = "I need a venue in Toronto for 15 people, for 2 nights, with a budget of $5000. Can you help me find one and book it?"
@@ -119,6 +127,9 @@ while(True):
     prev = len(input_data["messages"])
     response = agent.invoke(input_data, config=config)
     while "__interrupt__" in response:
+        show_thinking(response["messages"][-1])
+        if response["messages"][-1].text != "":
+            print(f"Agent - {response["messages"][-1].text}")
         agent_res = response["__interrupt__"][0].value
         for req in agent_res["action_requests"]:
             venue = VENUES.get(req["args"]["venue_id"],{})
